@@ -75,3 +75,8 @@ browser-data/
 docs/node_modules/
 docs/.vitepress/cache/
 docs/.vitepress/dist/
+
+# Java compilation output
+*.class
+/bin/
+/.openidea/
