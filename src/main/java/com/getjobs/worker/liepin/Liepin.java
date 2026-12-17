@@ -15,7 +15,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.microsoft.playwright.Locator;
 import com.microsoft.playwright.Page;
 import com.microsoft.playwright.Response;
-import com.microsoft.playwright.options.WaitForSelectorState;
+import com.microsoft.playwright.TimeoutError;
 import lombok.Getter;
 import lombok.Setter;
 import lombok.extern.slf4j.Slf4j;
@@ -45,9 +45,10 @@ public class Liepin {
         System.setProperty("log.name", "liepin");
     }
 
-    private int maxPage = 50;
+    private static final int DEFAULT_MAX_PAGES = 50;
     private final List<String> resultList = new ArrayList<>();
     private final List<LiepinEntity> lastApiEntities = new ArrayList<>();
+    private boolean emptySearchResult;
     private boolean monitoringRegistered = false;
     @Setter
     private LiepinConfig config;
@@ -154,6 +155,7 @@ public class Liepin {
             if (!cardList.isArray()) {
                 return;
             }
+            emptySearchResult = cardList.isEmpty();
             lastApiEntities.clear();
             for (JsonNode item : cardList) {
                 JsonNode job = item.path("job");
@@ -243,19 +245,13 @@ public class Liepin {
         // 清洗关键词：去掉前后引号与多余空白
         String cleanKeyword = keyword == null ? "" : keyword.replace("\"", "").trim();
         lastApiEntities.clear();
+        emptySearchResult = false;
         page.navigate(getSearchUrl() + "&key=" + cleanKeyword);
-        
-        // 等待分页元素加载
-        page.waitForSelector(PAGINATION_BOX, new Page.WaitForSelectorOptions().setTimeout(10000));
-        Locator paginationBox = page.locator(PAGINATION_BOX);
-        Locator lis = paginationBox.locator("li");
-        setMaxPage(lis);
-        
-        for (int i = 0; i < maxPage; i++) {
-            if (shouldStop()) {
-                info("收到停止指令，结束分页循环");
-                return;
-            }
+
+        Locator jobCards = page.locator(JOB_CARDS);
+        Locator paginationBox = page.locator(PAGINATION_BOX).first();
+        int maxPages = DEFAULT_MAX_PAGES;
+        for (int pageNumber = 1; pageNumber <= maxPages; pageNumber++) {
             try {
                 // 尝试关闭订阅弹窗
                 Locator closeBtn = page.locator(SUBSCRIBE_CLOSE_BTN);
@@ -264,50 +260,59 @@ public class Liepin {
                 }
             } catch (Exception ignored) {
             }
-            
-        // 等待岗位卡片挂载（不要求可见，避免因遮挡造成超时）
-        page.waitForSelector(
-            JOB_CARDS,
-            new Page.WaitForSelectorOptions()
-                .setState(WaitForSelectorState.ATTACHED)
-                .setTimeout(15000)
-        );
+
+            try {
+                page.waitForCondition(() -> shouldStop() || emptySearchResult || jobCards.count() > 0,
+                        new Page.WaitForConditionOptions().setTimeout(15000));
+            } catch (TimeoutError e) {
+                throw new IllegalStateException(String.format(
+                        "猎聘【%s】第 %d 页搜索结果加载超时，请检查页面是否已登录、是否出现验证提示或网络异常。",
+                        cleanKeyword, pageNumber), e);
+            }
+            if (shouldStop()) {
+                info("收到停止指令，结束分页循环");
+                return;
+            }
             // 接口响应在卡片渲染前就已到达并被 onResponse 处理，这里不能再等 30 秒默认超时，
             // 否则每页白白卡住半分钟。lastApiEntities 为空时才短暂等一下。
-            if (lastApiEntities.isEmpty()) {
+            if (!emptySearchResult && lastApiEntities.isEmpty()) {
                 try {
                     page.waitForResponse(r -> {
-                        try {
-                            String u = r.url();
-                            return u != null && u.contains("com.liepin.searchfront4c.pc-search-job") && r.status() == 200;
-                        } catch (Exception ignored) { return false; }
+                        String url = r.url();
+                        return r.status() == 200 && url != null
+                                && url.contains("com.liepin.searchfront4c.pc-search-job")
+                                && !url.contains("com.liepin.searchfront4c.pc-search-job-cond-init");
                     }, new Page.WaitForResponseOptions().setTimeout(3000), () -> {});
-                } catch (Exception ignored) {}
-            }
-            info(String.format("正在投递【%s】第【%d】页...", cleanKeyword, i + 1));
-            submitJob();
-            info(String.format("已投递第【%d】页所有的岗位...", i + 1));
-            
-            // 查找下一页按钮（AntD v5 结构）
-            paginationBox = page.locator(PAGINATION_BOX);
-            Locator nextLi = paginationBox.locator(NEXT_PAGE);
-            if (nextLi.count() > 0) {
-                String cls = nextLi.first().getAttribute("class");
-                boolean disabled = cls != null && cls.contains("ant-pagination-disabled");
-                if (!disabled) {
-                    lastApiEntities.clear(); // 下一页接口数据到达前不要沿用上一页的
-                    Locator btn = nextLi.first().locator("button.ant-pagination-item-link");
-                    if (btn.count() > 0) {
-                        btn.first().click();
-                    } else {
-                        nextLi.first().click();
-                    }
-                } else {
-                    break;
+                } catch (TimeoutError ignored) {
                 }
-            } else {
+            }
+            if (emptySearchResult) {
+                info(String.format("猎聘【%s】第 %d 页没有匹配岗位", cleanKeyword, pageNumber));
+                return;
+            }
+
+            info(String.format("正在投递【%s】第【%d】页...", cleanKeyword, pageNumber));
+            submitJob();
+            if (shouldStop()) {
+                return;
+            }
+            info(String.format("已处理第【%d】页的岗位", pageNumber));
+
+            if (pageNumber == 1) {
+                maxPages = readMaxPages(paginationBox.locator("li"));
+            }
+            Locator nextLi = paginationBox.locator(NEXT_PAGE).first();
+            if (pageNumber >= maxPages || nextLi.count() == 0 || nextLi.isDisabled()) {
                 break;
             }
+            Locator button = nextLi.locator("button.ant-pagination-item-link").first();
+            Locator nextControl = button.count() > 0 ? button : nextLi;
+            if (nextControl.isDisabled()) {
+                break;
+            }
+            lastApiEntities.clear();
+            emptySearchResult = false;
+            nextControl.click();
         }
         info(String.format("【%s】关键词投递完成！", cleanKeyword));
     }
@@ -327,18 +332,19 @@ public class Liepin {
         return sb.toString();
     }
 
-    private void setMaxPage(Locator lis) {
+    private int readMaxPages(Locator lis) {
         try {
             int count = lis.count();
             if (count >= 2) {
                 String pageText = lis.nth(count - 2).textContent();
                 int page = Integer.parseInt(pageText);
                 if (page > 1) {
-                    maxPage = page;
+                    return page;
                 }
             }
         } catch (Exception ignored) {
         }
+        return DEFAULT_MAX_PAGES;
     }
 
     private void submitJob() {

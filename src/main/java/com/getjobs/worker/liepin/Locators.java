@@ -6,9 +6,9 @@ package com.getjobs.worker.liepin;
  */
 public class Locators {
     // 搜索结果页相关元素（分页与弹窗）
-    public static final String PAGINATION_BOX = ".list-pagination-box";
+    public static final String PAGINATION_BOX = ".list-pagination-box:visible, ul.ant-pagination:visible";
     // Ant Design v5 中下一页为 li.ant-pagination-next 内的按钮
-    public static final String NEXT_PAGE = "li.ant-pagination-next";
+    public static final String NEXT_PAGE = "li.ant-pagination-next:not(.ant-pagination-disabled):visible";
     public static final String SUBSCRIBE_CLOSE_BTN = "div[class*='subscribe-close-btn']";
 
     // 岗位列表容器（用于遍历卡片和定位按钮）
